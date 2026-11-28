@@ -71,6 +71,8 @@ pub enum Command {
     /// Play a song radio, playlist, album or mix through watch-next.
     PlayTarget(Target),
     TogglePause,
+    /// Pause playback, or cancel loading/retrying/waiting immediately.
+    Pause,
     Next,
     Previous,
     Seek(f64),
@@ -339,7 +341,6 @@ enum Internal {
     Extended {
         epoch: u64,
         tracks: Vec<Track>,
-        then_play: bool,
         autoplay: bool,
     },
     /// A track failed twice; `online` says whether YouTube is reachable.
@@ -409,6 +410,14 @@ struct Worker {
     epoch: u64,
     retried: bool,
     reported: bool,
+    /// Consecutive songs that failed after retry without any audio playing.
+    consecutive_failures: u32,
+    /// A `PlayTarget` watch-next fetch is in flight.
+    loading_target: bool,
+    /// Position the current track started from, to know when audio has actually played.
+    track_start_pos: f64,
+    /// The current track has played audio since it started.
+    track_played: bool,
     /// An autoplay radio fetch for the current epoch is in flight.
     extending: bool,
     /// Next was asked for while the radio was still loading.
@@ -477,6 +486,10 @@ impl Worker {
             epoch: 0,
             retried: false,
             reported: false,
+            consecutive_failures: 0,
+            loading_target: false,
+            track_start_pos: 0.0,
+            track_played: false,
             extending: false,
             advance_pending: false,
             waiting_for_network: false,
@@ -609,6 +622,7 @@ impl Worker {
                 }
             }
             Command::PlayTracks { tracks, start } => {
+                self.consecutive_failures = 0;
                 self.new_epoch();
                 self.set_queue(tracks, start);
                 if let Some(pos) = self.pos {
@@ -616,7 +630,9 @@ impl Worker {
                 }
             }
             Command::PlayTarget(target) => {
+                self.consecutive_failures = 0;
                 let epoch = self.new_epoch();
+                self.loading_target = true;
                 self.decks.radio = deck::is_radio(&target);
                 self.state.loading = true;
                 self.emit(true);
@@ -654,7 +670,6 @@ impl Worker {
                         let extended = Internal::Extended {
                             epoch,
                             tracks: more.tracks,
-                            then_play: false,
                             autoplay: false,
                         };
                         if tx.send(extended).is_err() {
@@ -663,24 +678,14 @@ impl Worker {
                     }
                 });
             }
-            Command::TogglePause => {
-                if self.state.loading {
-                    // Resolving: nothing to pause yet.
-                } else if let (Some(mpv), false) = (self.mpv.clone(), self.idle) {
-                    if self.state.playing {
-                        // Pausing in a blend ends it: the new song pauses alone.
-                        self.finish_blend().await;
-                    }
-                    let _ = mpv.set("pause", json!(self.state.playing)).await;
-                } else if let Some(pos) = self.pos {
-                    // Nothing loaded (a restored session, the queue ended, or
-                    // mpv restarted): play, from where a restored song was.
-                    let at = self.resume_at.take();
-                    self.start_at(pos, at).await;
-                }
+            Command::TogglePause => self.toggle_pause().await,
+            Command::Pause => self.pause().await,
+            Command::Next => {
+                self.consecutive_failures = 0;
+                self.next(false).await;
             }
-            Command::Next => self.next(false).await,
             Command::Previous => {
+                self.consecutive_failures = 0;
                 if self.state.position > 3.0 || self.pos == Some(0) {
                     self.seek(0.0).await;
                 } else if let Some(pos) = self.pos {
@@ -732,11 +737,16 @@ impl Worker {
             }
             Command::JumpTo(pos) => {
                 if pos < self.queue.len() {
+                    self.consecutive_failures = 0;
                     self.start(pos).await;
                 }
             }
-            Command::Reconnect => self.connect(),
+            Command::Reconnect => {
+                self.consecutive_failures = 0;
+                self.connect();
+            }
             Command::UseProfile(profile) => {
+                self.consecutive_failures = 0;
                 let mut settings = crate::settings::Settings::load(&self.paths);
                 settings.browser_profile = Some(profile);
                 if let Err(error) = settings.save(&self.paths) {

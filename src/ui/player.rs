@@ -149,24 +149,26 @@ pub(super) fn player_bar(app: &App, ui: &mut Ui, p: &Palette, actions: &mut Vec<
             p.surface_hover.gamma_multiply(hover_disc),
         );
     }
-    if pb.loading {
+    let active = pb.playing || pb.loading;
+    if pb.loading && !play.hovered() {
         egui::Spinner::new()
             .size(28.0)
             .color(p.text)
             .paint_at(ui, Rect::from_center_size(rect.center(), Vec2::splat(28.0)));
     } else {
         // Play and pause are one shape: the triangle's halves become the bars.
+        // Hovering while loading shows Pause so a click clearly stops it.
         let m = motion::spring(
             ui.ctx(),
             play.id.with("morph"),
-            if pb.playing { 1.0 } else { 0.0 },
+            if active { 1.0 } else { 0.0 },
             420.0,
         );
         play_pause_glyph(ui, rect.center(), 15.0 * press, m, p.text);
     }
-    if named(play, if pb.playing { "Pause" } else { "Play" })
+    if named(play, if active { "Pause" } else { "Play" })
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(if pb.playing { "Pause" } else { "Play" })
+        .on_hover_text(if active { "Pause" } else { "Play" })
         .clicked()
     {
         actions.push(Action::Command(Command::TogglePause));

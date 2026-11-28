@@ -140,7 +140,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         if icon_button(row, Icon::SkipBack, 18.0, p.text, &p, "Previous").clicked() {
             actions.push(Action::Command(Command::Previous));
         }
-        let (icon, tip) = if pb.playing {
+        let (icon, tip) = if pb.playing || pb.loading {
             (Icon::Pause, "Pause")
         } else {
             (Icon::Play, "Play")

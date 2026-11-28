@@ -106,7 +106,7 @@ offline)
 	# Every request goes to a proxy that isn't there.
 	set -- "$@" -E HTTPS_PROXY=http://127.0.0.1:9 -E HTTP_PROXY=http://127.0.0.1:9 -E ALL_PROXY=http://127.0.0.1:9
 	;;
-showcase|library)
+showcase|library|failure-loop)
 	# No browser profiles at all: ytfast stays signed out. The desktop's
 	# Omarchy theme is linked in so the colours are the real ones.
 	fake="$dir/home"

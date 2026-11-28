@@ -1,9 +1,38 @@
 use super::*;
 
+/// Stop skipping automatically after this many songs fail in a row without
+/// any audio playing, so a broken extractor or stream source can't loop
+/// through the queue or autoplay forever.
+const MAX_CONSECUTIVE_FAILURES: u32 = 3;
+
+fn failure_hint(error: &str, stopped: bool) -> &'static str {
+    if error.contains("JavaScript runtime")
+        || error.contains("challenge solving failed")
+        || error.contains("remote-components")
+    {
+        if stopped {
+            " Install deno or node for yt-dlp, then press Play to try again."
+        } else {
+            " yt-dlp needs deno or node to play from YouTube."
+        }
+    } else if error.contains("ERROR: [youtube]") {
+        if stopped {
+            " Update yt-dlp, then press Play to try again."
+        } else {
+            " If songs keep skipping, update yt-dlp."
+        }
+    } else if stopped {
+        " Press Play to try again."
+    } else {
+        ""
+    }
+}
+
 impl super::Worker {
     /// A play request replaces the queue: results of earlier ones no longer apply.
     pub(super) fn new_epoch(&mut self) -> u64 {
         self.epoch += 1;
+        self.loading_target = false;
         self.extending = false;
         self.advance_pending = false;
         self.waiting_for_network = false;
@@ -114,6 +143,8 @@ impl super::Worker {
         self.reported = false;
         self.waiting_for_network = false;
         self.resume_at = at;
+        self.track_start_pos = at.unwrap_or(0.0);
+        self.track_played = false;
         self.asked = Instant::now();
         self.state.index = Some(pos);
         self.state.loading = true;
@@ -153,6 +184,8 @@ impl super::Worker {
         self.current_entry = None;
         self.retried = false;
         self.reported = false;
+        self.track_start_pos = 0.0;
+        self.track_played = false;
         self.asked = Instant::now();
         self.state.loading = true;
         self.state.position = 0.0;
@@ -330,6 +363,90 @@ impl super::Worker {
         self.mpv.clone()
     }
 
+    /// Whether playback is actively resolving, retrying, loading a target,
+    /// waiting for autoplay, or waiting for the connection (not paused on a
+    /// loaded track in mpv).
+    pub(super) fn is_loading_or_waiting(&self) -> bool {
+        self.waiting_for_network
+            || self.loading_target
+            || self.advance_pending
+            || (self.state.loading && (self.current_entry.is_none() || self.idle))
+    }
+
+    /// Pauses playback, or cancels any in-flight resolve, retry, target load,
+    /// autoplay advance, or offline wait immediately.
+    pub(super) async fn pause(&mut self) {
+        self.consecutive_failures = 0;
+        if self.loading_target {
+            self.epoch += 1;
+            self.loading_target = false;
+        }
+        let was_loading_unloaded = self.is_loading_or_waiting();
+        self.advance_pending = false;
+        self.waiting_for_network = false;
+        if was_loading_unloaded {
+            // Bump generation so any in-flight resolve, retry, reachability
+            // check or offline wakeup for this attempt is ignored.
+            self.generation += 1;
+            if let Some(old) = self.resolving.take() {
+                old.abort();
+            }
+            if let Some(old) = self.prefetching.take() {
+                old.abort();
+            }
+            self.retried = false;
+            self.buffering = false;
+            self.seeking = false;
+            self.finish_blend().await;
+            self.drop_cued().await;
+            if let (Some(mpv), false) = (self.mpv.clone(), self.idle) {
+                let _ = mpv.set("pause", json!(true)).await;
+            }
+            self.state.loading = false;
+            self.state.playing = false;
+            self.emit(true);
+            self.save_session(true);
+            return;
+        }
+        if let (Some(mpv), false) = (self.mpv.clone(), self.idle) {
+            if !self.paused {
+                self.finish_blend().await;
+                self.buffering = false;
+                self.seeking = false;
+                self.state.loading = false;
+                let _ = mpv.set("pause", json!(true)).await;
+                self.emit(true);
+            }
+        } else if self.state.loading || self.state.playing {
+            self.state.loading = false;
+            self.state.playing = false;
+            self.emit(true);
+        }
+    }
+
+    pub(super) async fn toggle_pause(&mut self) {
+        if self.is_loading_or_waiting() {
+            self.pause().await;
+        } else if let (Some(mpv), false) = (self.mpv.clone(), self.idle) {
+            if !self.paused {
+                // Pausing in a blend ends it: the new song pauses alone.
+                self.finish_blend().await;
+                self.buffering = false;
+                self.seeking = false;
+                self.state.loading = false;
+                self.emit(true);
+            }
+            let _ = mpv.set("pause", json!(!self.paused)).await;
+        } else if let Some(pos) = self.pos {
+            // Nothing loaded (a restored session, paused during load, the
+            // queue ended, stopped after failures, or mpv restarted): play,
+            // from where a restored song was.
+            self.consecutive_failures = 0;
+            let at = self.resume_at.take();
+            self.start_at(pos, at).await;
+        }
+    }
+
     pub(super) async fn next(&mut self, automatic: bool) {
         let Some(pos) = self.pos else { return };
         if self.decks.blending() {
@@ -365,11 +482,10 @@ impl super::Worker {
         } else if self.state.autoplay {
             // Continue with radio for the last track; play it as soon as it arrives.
             self.state.loading = true;
+            self.advance_pending = true;
             self.emit(true);
-            if self.extending {
-                self.advance_pending = true;
-            } else {
-                self.extend(true);
+            if !self.extending {
+                self.extend();
             }
         } else if automatic {
             self.state.playing = false;
@@ -383,12 +499,14 @@ impl super::Worker {
         self.finish_blend().await;
         if let (Some(mpv), Some(_)) = (&self.mpv, self.current_entry) {
             let _ = mpv.command(json!(["seek", seconds, "absolute"])).await;
+            self.track_start_pos = seconds;
             self.state.position = seconds;
             self.emit(true);
             self.save_session(true);
         } else if self.pos.is_some() {
             // Nothing loaded yet (a restored session): Play starts here.
             self.resume_at = Some(seconds);
+            self.track_start_pos = seconds;
             self.state.position = seconds;
             self.emit(true);
             self.save_session(true);
@@ -409,12 +527,12 @@ impl super::Worker {
     pub(super) fn maybe_extend(&mut self) {
         let Some(pos) = self.pos else { return };
         if self.state.autoplay && !self.extending && pos + 1 >= self.queue.len() {
-            self.extend(false);
+            self.extend();
         }
     }
 
     /// Fetches YouTube Music's radio for the last track of the queue.
-    fn extend(&mut self, then_play: bool) {
+    fn extend(&mut self) {
         let Some(last) = self.queue.last() else {
             return;
         };
@@ -443,7 +561,6 @@ impl super::Worker {
             let _ = tx.send(Internal::Extended {
                 epoch,
                 tracks,
-                then_play,
                 autoplay: true,
             });
         });
@@ -563,6 +680,7 @@ impl super::Worker {
                 if epoch != self.epoch {
                     return;
                 }
+                self.loading_target = false;
                 match result {
                     Ok(info) => {
                         let start = info.current;
@@ -586,7 +704,6 @@ impl super::Worker {
             Internal::Extended {
                 epoch,
                 tracks,
-                then_play,
                 autoplay,
             } => {
                 if epoch != self.epoch {
@@ -595,7 +712,7 @@ impl super::Worker {
                 if autoplay {
                     self.extending = false;
                 }
-                let play_now = then_play || (autoplay && std::mem::take(&mut self.advance_pending));
+                let play_now = autoplay && std::mem::take(&mut self.advance_pending);
                 let first_new = self.queue.len();
                 let known = self.queue.video_ids();
                 self.queue.extend(
@@ -632,16 +749,45 @@ impl super::Worker {
                     return;
                 }
                 if online {
-                    // yt-dlp's own words go behind Copy. Its extractor
-                    // failing for song after song usually means it is older
-                    // than YouTube's latest change.
-                    let hint = if error.contains("ERROR: [youtube]") {
-                        " If songs keep skipping, update yt-dlp."
-                    } else {
-                        ""
-                    };
+                    self.consecutive_failures += 1;
+                    // Never wrap back to the only song in the queue, and stop
+                    // after consecutive failures instead of looping forever.
+                    let single_loop = self.queue.len() <= 1
+                        && self.state.repeat == Repeat::All
+                        && !self.state.autoplay;
+                    let can_advance = self.pos.is_some_and(|p| p + 1 < self.queue.len())
+                        || (self.state.repeat == Repeat::All && self.queue.len() > 1)
+                        || self.state.autoplay;
+                    if self.consecutive_failures >= MAX_CONSECUTIVE_FAILURES
+                        || single_loop
+                        || !can_advance
+                    {
+                        self.state.loading = false;
+                        self.state.playing = false;
+                        self.advance_pending = false;
+                        self.retried = false;
+                        self.emit(true);
+                        self.save_session(true);
+                        let text = if self.consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                            format!(
+                                "Playback stopped after {} songs couldn't play.{}",
+                                self.consecutive_failures,
+                                failure_hint(&error, true)
+                            )
+                        } else {
+                            format!("Couldn't play “{title}”.{}", failure_hint(&error, false))
+                        };
+                        self.sink.send(Event::Problem {
+                            text,
+                            detail: error,
+                        });
+                        return;
+                    }
                     self.sink.send(Event::Problem {
-                        text: format!("Couldn't play “{title}”, skipped it.{hint}"),
+                        text: format!(
+                            "Couldn't play “{title}”, skipped it.{}",
+                            failure_hint(&error, false)
+                        ),
                         detail: error,
                     });
                     self.next(true).await;
@@ -705,6 +851,7 @@ impl super::Worker {
                     && self.waiting_for_network
                     && let Some(pos) = self.pos
                 {
+                    self.consecutive_failures = 0;
                     self.start(pos).await;
                 }
             }
@@ -778,6 +925,8 @@ impl super::Worker {
         self.queue.reached(pos);
         self.retried = false;
         self.reported = false;
+        self.track_start_pos = 0.0;
+        self.track_played = false;
         let track = self.track_at(pos).cloned();
         self.state.index = Some(pos);
         self.state.position = 0.0;
@@ -823,6 +972,14 @@ impl super::Worker {
                         return;
                     };
                     self.state.position = position;
+                    if !self.track_played
+                        && !self.paused
+                        && !self.idle
+                        && position >= self.track_start_pos + 0.5
+                    {
+                        self.track_played = true;
+                        self.consecutive_failures = 0;
+                    }
                     if self.deck_position().await {
                         // The next song took over on the second deck.
                         return;
@@ -843,6 +1000,9 @@ impl super::Worker {
                 }
                 "pause" => {
                     self.paused = data.as_bool() == Some(true);
+                    if self.paused && !self.is_loading_or_waiting() {
+                        self.state.loading = false;
+                    }
                     self.state.playing = !self.paused && !self.idle && self.pos.is_some();
                     self.emit(true);
                     if self.paused {
@@ -857,7 +1017,7 @@ impl super::Worker {
                     } else {
                         self.buffering = on;
                     }
-                    if !self.waiting_for_network {
+                    if !self.waiting_for_network && !self.paused {
                         self.state.loading = self.buffering || self.seeking;
                         self.emit(true);
                     }
@@ -914,10 +1074,14 @@ impl super::Worker {
                 }
                 // mpv reports a stream that stopped working (its URL expired
                 // during a long song or pause, or the connection dropped) as
-                // the song's end: one well short of the length is a failure.
-                let cut_short = !self.retried
-                    && self.state.duration > 0.0
-                    && self.state.position < self.state.duration - 5.0;
+                // the song's end: one well short of the length (or ending at 0
+                // before any audio played) is a failure. Checking this even
+                // after a retry keeps a broken stream on the `fail` path and
+                // its consecutive-failure limit instead of looping Repeat one
+                // or skipping silently.
+                let cut_short = (self.state.duration > 0.0
+                    && self.state.position < self.state.duration - 5.0)
+                    || (!self.track_played && self.state.position < 0.5);
                 match reason.as_str() {
                     "eof" if !cut_short => {
                         if self.appended.is_some() {

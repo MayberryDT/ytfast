@@ -407,7 +407,8 @@ pub(super) fn handle(app: &App, ctx: &Context, actions: &mut Vec<Action>) {
         let control = |c| Action::Control(c);
         let action = match does {
             Do::Close => closing,
-            Do::TogglePause => (!app.queue.is_empty()).then(|| command(Command::TogglePause)),
+            Do::TogglePause => (!app.queue.is_empty() || app.playback.loading)
+                .then(|| command(Command::TogglePause)),
             Do::Seek(by) => Some(control(ControlAction::SeekBy(by))),
             Do::Previous => Some(command(Command::Previous)),
             Do::Next => Some(command(Command::Next)),

@@ -113,24 +113,32 @@ impl Remote {
     }
 
     pub fn toggle(&self) {
-        if self.now().track().is_some() {
+        let now = self.now();
+        if now.track().is_some() || now.playback.loading {
             self.command(Command::TogglePause);
         }
     }
 
     pub fn play(&self) {
-        let (has_track, playing) = {
+        let (has_track, active) = {
             let now = self.now();
-            (now.track().is_some(), now.playback.playing)
+            (
+                now.track().is_some(),
+                now.playback.playing || now.playback.loading,
+            )
         };
-        if has_track && !playing {
+        if has_track && !active {
             self.command(Command::TogglePause);
         }
     }
 
     pub fn pause(&self) {
-        if self.now().playback.playing {
-            self.command(Command::TogglePause);
+        let active = {
+            let now = self.now();
+            now.playback.playing || now.playback.loading
+        };
+        if active {
+            self.command(Command::Pause);
         }
     }
 

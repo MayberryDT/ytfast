@@ -525,6 +525,11 @@ impl Resolver {
 
     /// One yt-dlp run; also says whether it had the account's cookies.
     async fn run_ytdlp(&self, video_id: &str, speculative: bool) -> Result<(Stream, bool)> {
+        #[cfg(feature = "e2e")]
+        if let Some((delay, message)) = crate::e2e::resolve_failure(video_id) {
+            tokio::time::sleep(delay).await;
+            bail!("{message}");
+        }
         let cookies = self.cookie_file.lock().expect("cookie lock").clone();
         // yt-dlp rewrites the cookie file it is given, so it gets a copy.
         let copy = cookies.as_ref().map(|_| {
@@ -544,8 +549,18 @@ impl Resolver {
         };
         command.args([
             "--ignore-config",
-            "--no-warnings",
             "--no-playlist",
+            // yt-dlp only enables deno by default; enable every runtime it
+            // supports so node, quickjs or bun can solve YouTube's JS
+            // challenges when deno isn't installed.
+            "--js-runtimes",
+            "deno",
+            "--js-runtimes",
+            "node",
+            "--js-runtimes",
+            "quickjs",
+            "--js-runtimes",
+            "bun",
             "-f",
             "774/141/251/140/250/249/139",
         ]);
@@ -570,12 +585,25 @@ impl Resolver {
             .context("running yt-dlp")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let line = stderr
+            let error = stderr
                 .lines()
                 .rev()
                 .find(|l| l.contains("ERROR"))
-                .unwrap_or("yt-dlp failed");
-            bail!("{}", line.trim());
+                .unwrap_or("yt-dlp failed")
+                .trim();
+            let warning = stderr
+                .lines()
+                .find(|l| {
+                    l.contains("WARNING:")
+                        && (l.contains("JavaScript runtime")
+                            || l.contains("challenge solving failed")
+                            || l.contains("remote-components"))
+                })
+                .map(str::trim);
+            match warning {
+                Some(warning) => bail!("{error}\n{warning}"),
+                None => bail!("{error}"),
+            }
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut parts = stdout.trim().splitn(3, '\t');

@@ -23,6 +23,34 @@ use crate::model::{Account, Target};
 /// the recovery scenario.
 static SABOTAGE: std::sync::Mutex<BTreeMap<String, u32>> = std::sync::Mutex::new(BTreeMap::new());
 
+/// Simulated yt-dlp resolve failures (video id → (delay, error message)), for
+/// testing Pause while loading and the consecutive-failure circuit breaker.
+static RESOLVE_FAILURES: std::sync::Mutex<BTreeMap<String, (Duration, String)>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn set_resolve_failure(video_id: &str, delay: Duration, message: impl Into<String>) {
+    RESOLVE_FAILURES
+        .lock()
+        .expect("resolve_failures lock")
+        .insert(video_id.to_owned(), (delay, message.into()));
+}
+
+fn clear_resolve_failures() {
+    RESOLVE_FAILURES
+        .lock()
+        .expect("resolve_failures lock")
+        .clear();
+}
+
+/// Whether `video_id` should fail during resolution after a simulated delay.
+pub fn resolve_failure(video_id: &str) -> Option<(Duration, String)> {
+    RESOLVE_FAILURES
+        .lock()
+        .expect("resolve_failures lock")
+        .get(video_id)
+        .cloned()
+}
+
 fn sabotage(video_id: &str, times: u32) {
     SABOTAGE
         .lock()
@@ -238,6 +266,7 @@ fn scenario(name: &str) -> Vec<Step> {
     match name {
         n if n.starts_with("demo-") => demo::scenario(n),
         "recovery" => recovery(),
+        "failure-loop" => failure_loop(),
         "offline" => no_connection(),
         "theme" => theme(),
         "showcase" => showcase(),
@@ -486,6 +515,124 @@ fn recovery() -> Vec<Step> {
             if a.playback.playing {
                 a.backend.send(Command::TogglePause);
             }
+        }),
+    ]
+}
+
+/// Pressing Pause while a song is loading/failing cancels it immediately, and
+/// consecutive failures stop playback after three songs instead of looping
+/// through the queue or autoplay forever.
+fn failure_loop() -> Vec<Step> {
+    use crate::model::Repeat;
+    vec![
+        wait("public home loaded", 60.0, current_loaded),
+        run("open a public album", |a| {
+            a.open(View::Page(Target::browse(E2E_ALBUM)));
+        }),
+        wait("album loaded", 60.0, current_loaded),
+        run("fail resolves slowly and start track 1", |a| {
+            let tracks: Vec<crate::model::Track> = a
+                .page_state(&Target::browse(E2E_ALBUM))
+                .and_then(|s| s.page.as_ref())
+                .map(|p| {
+                    p.shelves
+                        .iter()
+                        .flat_map(|s| &s.items)
+                        .filter_map(|i| i.track.clone())
+                        .take(6)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for t in tracks.iter().take(5) {
+                a.backend.make_cold(&t.video_id);
+                set_resolve_failure(
+                    &t.video_id,
+                    Duration::from_millis(1500),
+                    format!(
+                        "ERROR: [youtube] {}: Requested format is not available (simulated)",
+                        t.video_id
+                    ),
+                );
+            }
+            a.backend.send(Command::PlayTracks { tracks, start: 0 });
+        }),
+        wait("track 1 is loading", 10.0, |a| {
+            a.playback.index == Some(0) && a.playback.loading
+        }),
+        click("Pause"),
+        wait("Pause stopped loading immediately", 3.0, |a| {
+            !a.playback.loading && !a.playback.playing
+        }),
+        Step::Sleep(3.5),
+        wait("stayed stopped without retrying or skipping", 1.0, |a| {
+            a.playback.index == Some(0)
+                && !a.playback.loading
+                && !a.playback.playing
+                && a.errors.is_empty()
+        }),
+        measure("paused_while_loading", |a| {
+            json!({
+                "index": a.playback.index,
+                "loading": a.playback.loading,
+                "playing": a.playback.playing,
+                "errors": a.errors,
+            })
+        }),
+        Step::Screenshot("f1-paused-while-loading"),
+        run(
+            "speed up simulated failures and enable Repeat all + Autoplay",
+            |a| {
+                cycle_repeat_to(a, Repeat::All);
+                a.backend.send(Command::Autoplay(true));
+                for t in a.queue.iter().take(5) {
+                    a.backend.make_cold(&t.video_id);
+                    set_resolve_failure(
+                        &t.video_id,
+                        Duration::from_millis(250),
+                        format!(
+                            "ERROR: [youtube] {}: Requested format is not available (simulated)",
+                            t.video_id
+                        ),
+                    );
+                }
+            },
+        ),
+        wait("repeat all on", 3.0, |a| a.playback.repeat == Repeat::All),
+        click("Play"),
+        wait("stopped after 3 consecutive failures", 45.0, |a| {
+            !a.playback.loading
+                && !a.playback.playing
+                && a.errors
+                    .iter()
+                    .any(|e| e.text.starts_with("Playback stopped after 3 songs"))
+        }),
+        Step::Sleep(3.0),
+        wait("stayed stopped on song 3 without looping", 1.0, |a| {
+            a.playback.index == Some(2) && !a.playback.loading && !a.playback.playing
+        }),
+        measure("stopped_after_three", |a| {
+            json!({
+                "index": a.playback.index,
+                "loading": a.playback.loading,
+                "playing": a.playback.playing,
+                "errors": a.errors,
+            })
+        }),
+        Step::Screenshot("f2-stopped-after-three"),
+        run("clear failures and play song 4 for real", |a| {
+            clear_resolve_failures();
+            a.backend.send(Command::JumpTo(3));
+        }),
+        wait("a song plays after recovery", 90.0, |a| {
+            a.playback.index.is_some_and(|i| i >= 3)
+                && a.playback.playing
+                && a.playback.position > 0.5
+        }),
+        measure("recovered", playing_track),
+        Step::Screenshot("f3-recovered"),
+        click("Pause"),
+        wait("paused cleanly at end", 3.0, |a| {
+            !a.playback.playing && !a.playback.loading
         }),
     ]
 }

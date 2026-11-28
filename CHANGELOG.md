@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Pause now immediately cancels in-flight track resolution, retries, target/radio loading, and offline waits across the player bar (hovering the loading spinner reveals Pause), Spacebar, mini player, tray, CLI (`ytfast pause`), and MPRIS.
+- Stop playback automatically after three consecutive songs fail without playing audio instead of looping through the queue, Repeat all, or autoplay forever, and fix premature EOFs after a retry from bypassing the failure path under Repeat one.
+- Enable all yt-dlp JS runtimes (`deno`, `node`, `quickjs`, `bun`) via `--js-runtimes` so stream resolution keeps working when `deno` is absent, and surface JS-runtime/challenge-solver warnings alongside yt-dlp errors behind Copy.
+
 ## 0.4.0 — 2026-11-24
 
 Change type: feature

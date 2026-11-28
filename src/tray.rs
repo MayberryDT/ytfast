@@ -45,7 +45,7 @@ impl Shown {
                     format!("{} · {artists}", t.title)
                 }
             }),
-            playing: now.playback.playing,
+            playing: now.playback.playing || now.playback.loading,
         }
     }
 }
@@ -115,7 +115,7 @@ impl ksni::Tray for Tray {
         vec![
             StandardItem {
                 label: if self.shown.playing { "Pause" } else { "Play" }.into(),
-                enabled: song,
+                enabled: song || self.shown.playing,
                 activate: Box::new(|tray: &mut Self| tray.remote.toggle()),
                 ..StandardItem::default()
             }
