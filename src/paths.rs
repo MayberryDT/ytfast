@@ -1,6 +1,7 @@
 //! Where ytfast keeps things.
 
-use std::os::unix::fs::DirBuilderExt;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -39,6 +40,29 @@ impl Paths {
             private_dir(dir)?;
         }
         Ok(paths)
+    }
+
+    /// Records only caller-supplied playback categories and numeric measurements.
+    /// Keep one previous file and never let a logging failure interrupt playback.
+    pub fn playback_diagnostic(&self, event: &str) {
+        let path = self.cache.join("playback.log");
+        if path.metadata().is_ok_and(|m| m.len() >= 64 * 1024)
+            && std::fs::rename(&path, self.cache.join("playback.log.1")).is_err()
+        {
+            return;
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)
+        {
+            let seconds = std::time::SystemTime::UNIX_EPOCH
+                .elapsed()
+                .unwrap_or_default()
+                .as_secs();
+            let _ = writeln!(file, "{seconds} {event}");
+        }
     }
 
     pub fn cookie_file(&self) -> PathBuf {

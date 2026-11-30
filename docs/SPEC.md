@@ -50,7 +50,7 @@ Earlier YouTube Music players for Omarchy didn't look or feel like YouTube Music
 - ytfast reads YouTube cookies from a signed-in Chromium-family browser profile's live cookie store (Brave Origin, Brave, Google Chrome or Chromium) on launch and when YouTube rejects the session. It never asks you to paste headers or export files. The browser is never restarted or modified.
 - Signed-in state is established by an account-only request succeeding, never by a cookie file existing. The UI shows the account (name/avatar) when signed in.
 - If the session is invalid or expired, ytfast says so plainly and offers **Reconnect** (re-read the browser cookies). Public browsing and playback keep working in the meantime at the best available quality.
-- If a track fails to resolve or stream, ytfast retries once with fresh data, then skips to the next track and shows a readable error with a Copy button. After three consecutive tracks fail without playing audio, playback stops rather than looping through the queue or autoplay, and pressing Pause cancels loading, retrying or waiting at once. Playback never stalls silently.
+- If a track fails to resolve or stream, ytfast retries once with fresh data, then skips to the next track and shows a readable error with a Copy button. After three consecutive tracks fail, playback stops on the failed track and offers Retry and Copy. Ten seconds of playback or a track ending normally clears the failure count. Pressing Pause cancels loading, retrying or waiting at once. Playback never stalls silently.
 - Network loss shows an offline state on affected content. Cached pages stay browsable, and playback resumes when the connection returns.
 - ytfast is single-instance: launching it again focuses the existing window.
 

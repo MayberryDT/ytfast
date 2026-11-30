@@ -619,14 +619,15 @@ fn failure_loop() -> Vec<Step> {
             })
         }),
         Step::Screenshot("f2-stopped-after-three"),
-        run("clear failures and play song 4 for real", |a| {
+        run("make the failed song playable", |a| {
             clear_resolve_failures();
-            a.backend.send(Command::JumpTo(3));
+            if let Some(track) = a.queue.get(2) {
+                start_stand_in(&track.video_id);
+            }
         }),
+        click("Retry playback"),
         wait("a song plays after recovery", 90.0, |a| {
-            a.playback.index.is_some_and(|i| i >= 3)
-                && a.playback.playing
-                && a.playback.position > 0.5
+            a.playback.index == Some(2) && a.playback.playing && a.playback.position > 0.5
         }),
         measure("recovered", playing_track),
         Step::Screenshot("f3-recovered"),

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.2 — 2026-11-30
+
+Change type: fix
+
+- Stop on the third consecutive playback failure and offer Retry on the failed track. Ten seconds of playback or a normal track ending clears the failure count.
+- Record playback failures and retry outcomes in a rotating local log. Entries omit track identifiers, titles, stream URLs, and cookies.
+
 ## 0.4.1 — 2026-11-28
 
 Change type: fix

@@ -108,6 +108,8 @@ pub fn describe(itag: u32) -> String {
 pub enum Request {
     Ready(Result<Stream>),
     Waiting(Waiting),
+    #[cfg(feature = "e2e")]
+    SimulatedFailure(std::time::Duration, String),
 }
 
 /// A share of a run; dropping the last share of a playback run stops it.
@@ -122,6 +124,11 @@ impl Request {
         let waiting = match self {
             Request::Ready(result) => return result,
             Request::Waiting(waiting) => waiting,
+            #[cfg(feature = "e2e")]
+            Request::SimulatedFailure(delay, message) => {
+                tokio::time::sleep(delay).await;
+                bail!("{message}");
+            }
         };
         let mut rx = waiting.flight.result.subscribe();
         let outcome = rx
@@ -276,6 +283,10 @@ impl Resolver {
     /// Asks for a stream for playback. The share is taken at once, so a run
     /// handed from one waiter to the next is never stopped in between.
     pub fn request(self: &Arc<Self>, video_id: &str) -> Request {
+        #[cfg(feature = "e2e")]
+        if let Some((delay, message)) = crate::e2e::resolve_failure(video_id) {
+            return Request::SimulatedFailure(delay, message);
+        }
         #[cfg(feature = "e2e")]
         if crate::e2e::sabotaged(video_id) {
             return Request::Ready(Ok(Stream {

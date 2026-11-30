@@ -440,11 +440,12 @@ pub(super) fn errors(app: &App, ui: &mut Ui, p: &Palette, actions: &mut Vec<Acti
     let width = (area.width() - 48.0).min(640.0);
     let mut y = area.bottom() - 16.0;
     for (i, error) in app.errors.iter().enumerate().rev() {
+        let button_width = if error.retry.is_some() { 114.0 } else { 80.0 };
         let galley = ui.painter().layout(
             error.text.clone(),
             font(Weight::Regular, 14.0),
             p.text,
-            width - 120.0,
+            (width - button_width - 40.0).max(1.0),
         );
         let height = galley.size().y + 24.0;
         let rect = Rect::from_min_size(
@@ -468,11 +469,25 @@ pub(super) fn errors(app: &App, ui: &mut Ui, p: &Palette, actions: &mut Vec<Acti
         let mut buttons = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(Rect::from_min_max(
-                    pos2(rect.right() - 80.0, rect.top() + 2.0),
+                    pos2(rect.right() - button_width, rect.top() + 2.0),
                     rect.right_bottom(),
                 ))
                 .layout(Layout::left_to_right(Align::Min)),
         );
+        if let Some(generation) = error.retry
+            && icon_button(
+                &mut buttons,
+                Icon::Refresh,
+                16.0,
+                p.secondary,
+                p,
+                "Retry playback",
+            )
+            .clicked()
+        {
+            actions.push(Action::Command(Command::RetryPlayback(generation)));
+            actions.push(Action::DismissError(i));
+        }
         if icon_button(&mut buttons, Icon::Copy, 16.0, p.secondary, p, "Copy").clicked() {
             let text = match &error.detail {
                 Some(detail) => format!("{}\n{detail}", error.text),

@@ -194,6 +194,7 @@ pub enum Action {
 pub struct Notice {
     pub text: String,
     pub detail: Option<String>,
+    pub retry: Option<u64>,
 }
 
 pub struct App {
@@ -643,9 +644,14 @@ impl App {
                 self.recent_searches.truncate(crate::searches::KEEP);
             }
             Event::Error(error) => self.push_error(error),
-            Event::Problem { text, detail } => self.push_notice(Notice {
+            Event::Problem {
+                text,
+                detail,
+                retry,
+            } => self.push_notice(Notice {
                 text,
                 detail: Some(detail),
+                retry,
             }),
             Event::Profiles { list, current } => {
                 self.profiles = list;
@@ -665,6 +671,7 @@ impl App {
         self.push_notice(Notice {
             text: error,
             detail: None,
+            retry: None,
         });
     }
 

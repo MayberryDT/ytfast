@@ -71,6 +71,7 @@ pub enum Command {
     /// Play a song radio, playlist, album or mix through watch-next.
     PlayTarget(Target),
     TogglePause,
+    RetryPlayback(u64),
     /// Pause playback, or cancel loading/retrying/waiting immediately.
     Pause,
     Next,
@@ -183,6 +184,7 @@ pub enum Event {
     Problem {
         text: String,
         detail: String,
+        retry: Option<u64>,
     },
     /// The browser profiles signed in to YouTube, and the one in use.
     Profiles {
@@ -679,6 +681,7 @@ impl Worker {
                 });
             }
             Command::TogglePause => self.toggle_pause().await,
+            Command::RetryPlayback(generation) => self.retry_playback(generation).await,
             Command::Pause => self.pause().await,
             Command::Next => {
                 self.consecutive_failures = 0;

@@ -1,9 +1,10 @@
 use super::*;
 
 /// Stop skipping automatically after this many songs fail in a row without
-/// any audio playing, so a broken extractor or stream source can't loop
+/// sustained audio playing, so a broken extractor or stream source can't loop
 /// through the queue or autoplay forever.
 const MAX_CONSECUTIVE_FAILURES: u32 = 3;
+const HEALTHY_PLAYBACK_SECONDS: f64 = 10.0;
 
 fn failure_hint(error: &str, stopped: bool) -> &'static str {
     if error.contains("JavaScript runtime")
@@ -11,18 +12,16 @@ fn failure_hint(error: &str, stopped: bool) -> &'static str {
         || error.contains("remote-components")
     {
         if stopped {
-            " Install deno or node for yt-dlp, then press Play to try again."
+            " Install deno or node for yt-dlp, then retry playback."
         } else {
             " yt-dlp needs deno or node to play from YouTube."
         }
     } else if error.contains("ERROR: [youtube]") {
         if stopped {
-            " Update yt-dlp, then press Play to try again."
+            " Update yt-dlp, then retry playback."
         } else {
             " If songs keep skipping, update yt-dlp."
         }
-    } else if stopped {
-        " Press Play to try again."
     } else {
         ""
     }
@@ -447,6 +446,17 @@ impl super::Worker {
         }
     }
 
+    pub(super) async fn retry_playback(&mut self, generation: u64) {
+        if generation == self.generation
+            && !self.state.playing
+            && !self.is_loading_or_waiting()
+            && let Some(pos) = self.pos
+        {
+            self.consecutive_failures = 0;
+            self.start_at(pos, Some(self.state.position)).await;
+        }
+    }
+
     pub(super) async fn next(&mut self, automatic: bool) {
         let Some(pos) = self.pos else { return };
         if self.decks.blending() {
@@ -604,7 +614,12 @@ impl super::Worker {
                                     track.video_id,
                                     self.asked.elapsed().as_secs_f64()
                                 );
-                                self.resume_at = None;
+                                if let Some(at) = self.resume_at.take() {
+                                    self.track_start_pos = at;
+                                }
+                                if self.retried {
+                                    self.paths.playback_diagnostic("retry submitted to mpv");
+                                }
                                 self.current_entry = Some(entry);
                                 let _ = mpv.set("pause", json!(false)).await;
                                 self.state.format = Some(resolver::describe(stream.itag));
@@ -614,10 +629,16 @@ impl super::Worker {
                                 #[cfg(feature = "e2e")]
                                 self.probe_gain();
                             }
-                            Err(error) => self.fail(&track, &format!("{error:#}")).await,
+                            Err(error) => {
+                                self.fail(&track, "mpv load command", &format!("{error:#}"))
+                                    .await
+                            }
                         }
                     }
-                    Err(error) => self.fail(&track, &format!("{error:#}")).await,
+                    Err(error) => {
+                        self.fail(&track, "yt-dlp resolve", &format!("{error:#}"))
+                            .await
+                    }
                 }
             }
             Internal::NextReady {
@@ -750,6 +771,10 @@ impl super::Worker {
                 }
                 if online {
                     self.consecutive_failures += 1;
+                    self.paths.playback_diagnostic(&format!(
+                        "retry failed; YouTube Music homepage answered; failures={}",
+                        self.consecutive_failures
+                    ));
                     // Never wrap back to the only song in the queue, and stop
                     // after consecutive failures instead of looping forever.
                     let single_loop = self.queue.len() <= 1
@@ -777,9 +802,11 @@ impl super::Worker {
                         } else {
                             format!("Couldn't play “{title}”.{}", failure_hint(&error, false))
                         };
+                        self.paths.playback_diagnostic("stopped on failed track");
                         self.sink.send(Event::Problem {
                             text,
                             detail: error,
+                            retry: Some(generation),
                         });
                         return;
                     }
@@ -789,10 +816,14 @@ impl super::Worker {
                             failure_hint(&error, false)
                         ),
                         detail: error,
+                        retry: None,
                     });
+                    self.paths.playback_diagnostic("skipped failed track");
                     self.next(true).await;
                 } else {
                     // Offline: don't skip through the queue; play this song when the connection returns.
+                    self.paths
+                        .playback_diagnostic("retry failed; waiting for YouTube Music homepage");
                     self.waiting_for_network = true;
                     self.state.loading = true;
                     self.emit(true);
@@ -864,8 +895,27 @@ impl super::Worker {
 
     /// A track failed: retry once with a freshly resolved stream; then skip,
     /// unless YouTube is unreachable, in which case wait for the connection.
-    async fn fail(&mut self, track: &Track, error: &str) {
-        log::warn!("playback failed: {error}");
+    async fn fail(&mut self, track: &Track, source: &str, error: &str) {
+        // Persist only fixed categories. Player and extractor messages can contain URLs.
+        let kind = if error.contains("Requested format is not available") {
+            "format unavailable"
+        } else if error.contains("challenge solving failed") {
+            "challenge failed"
+        } else if error.contains("HTTP Error 403") || error.contains("HTTP error 403") {
+            "HTTP 403"
+        } else if error.contains("HTTP Error 429") || error.contains("HTTP error 429") {
+            "HTTP 429"
+        } else if error == "loading failed" {
+            "loading failed"
+        } else {
+            "other"
+        };
+        log::warn!("playback failed: {source} ({kind})");
+        let attempt = if self.retried { "retry" } else { "initial" };
+        self.paths.playback_diagnostic(&format!(
+            "{source} failed ({kind}); attempt={attempt}; position={:.0}s; duration={:.0}s",
+            self.state.position, self.state.duration
+        ));
         // A song that fails while it blends in takes the old one with it.
         self.stop_tail().await;
         if !self.retried {
@@ -978,7 +1028,15 @@ impl super::Worker {
                         && position >= self.track_start_pos + 0.5
                     {
                         self.track_played = true;
+                    }
+                    if self.consecutive_failures != 0
+                        && !self.paused
+                        && !self.idle
+                        && !self.seeking
+                        && position >= self.track_start_pos + HEALTHY_PLAYBACK_SECONDS
+                    {
                         self.consecutive_failures = 0;
+                        self.paths.playback_diagnostic("playback recovered");
                     }
                     if self.deck_position().await {
                         // The next song took over on the second deck.
@@ -1084,6 +1142,7 @@ impl super::Worker {
                     || (!self.track_played && self.state.position < 0.5);
                 match reason.as_str() {
                     "eof" if !cut_short => {
+                        self.consecutive_failures = 0;
                         if self.appended.is_some() {
                             // mpv moves on to it itself, gapless.
                         } else if self.state.repeat == Repeat::One && !self.sleeping_at_song_end() {
@@ -1103,8 +1162,13 @@ impl super::Worker {
                         self.drop_appended().await;
                         self.current_entry = None;
                         if let Some(track) = self.current().cloned() {
+                            let source = if reason == "eof" {
+                                "mpv early EOF"
+                            } else {
+                                "mpv stream"
+                            };
                             let error = error.unwrap_or_else(|| "the stream failed".into());
-                            self.fail(&track, &error).await;
+                            self.fail(&track, source, &error).await;
                         }
                     }
                     _ => {}
